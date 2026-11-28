@@ -1,0 +1,8 @@
+{
+  "web": "nginx",
+  "db": "mysql",
+  "firewall": false,
+  "ssh_port": 22,
+  "php": null,
+  "php_sury": false
+}

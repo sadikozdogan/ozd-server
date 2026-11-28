@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Yayın taslağı / Prepare release
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Sürümü ve testleri doğrula / Check version and tests
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          test "$GITHUB_REF_NAME" = "v$version"
+          test "$(python3 server.py --version)" = "OZD Server $version"
+          python3 -m unittest discover -s tests -v
+      - name: ZIP'i oluştur ve doğrula / Build and verify ZIP
+        run: |
+          bash scripts/build-release.sh
+          cd dist
+          sha256sum -c -- *.zip.sha256
+          unzip -t -- *.zip
+      - name: GitHub yayın taslağı oluştur / Create GitHub release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat VERSION)
+          args=(--draft --verify-tag --title "OZD Server $version")
+          notes="docs/releases/$version.md"
+          if [[ -f "$notes" ]]; then
+            repo_page="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/"
+            notes_path="$RUNNER_TEMP/ozd-server-release-notes.md"
+            sed "s|](../../README|](${repo_page}README|g" "$notes" > "$notes_path"
+            args+=(--notes-file "$notes_path")
+          else
+            args+=(--generate-notes)
+          fi
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 "${args[@]}"

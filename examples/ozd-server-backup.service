@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Back up all OZD Server sites
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/ozd-server backup --all

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Testler / Tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  checks:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Sözdizimini denetle / Check syntax
+        run: |
+          for script in install.sh scripts/*.sh tests/*.sh; do
+            bash -n "$script" || exit
+          done
+          python3 -m py_compile server.py
+      - name: Birim testlerini çalıştır / Run unit tests
+        run: python3 -m unittest discover -s tests -v

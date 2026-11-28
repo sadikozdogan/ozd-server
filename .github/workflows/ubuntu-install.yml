@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Ubuntu 24.04 kurulumu / Ubuntu 24.04 installation
+on:
+  workflow_dispatch:
+    inputs:
+      web:
+        description: Web sunucusu profili / Web server profile
+        type: choice
+        options: [nginx, apache, proxy]
+        default: nginx
+      db:
+        description: Veritabanı profili / Database profile
+        type: choice
+        options: [mysql, mariadb]
+        default: mysql
+      php:
+        description: PHP sürümü (8.4/8.5 için Surý) / PHP version (Surý for 8.4/8.5)
+        type: choice
+        options: ['8.3', '8.4', '8.5']
+        default: '8.3'
+      php_sury:
+        description: Gerekirse Surý kaynağına izin ver / Allow the Surý source if needed
+        type: boolean
+        default: false
+      no_www:
+        description: www olmadan kur / Install without www
+        type: boolean
+        default: false
+      wp_cli_sha256:
+        description: İsteğe bağlı WP-CLI 2.12.0 SHA-256 / Optional WP-CLI 2.12.0 SHA-256 override
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: VM araçlarını kur / Install VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+      - name: Temiz Ubuntu VM üzerinde dene / Test in a clean Ubuntu VM
+        env:
+          OZD_WEB: ${{ inputs.web }}
+          OZD_DB: ${{ inputs.db }}
+          OZD_PHP: ${{ inputs.php }}
+          OZD_PHP_SURY: ${{ inputs.php_sury }}
+          OZD_NO_WWW: ${{ inputs.no_www }}
+          OZD_WP_CLI_SHA256: ${{ inputs.wp_cli_sha256 }}
+        run: bash tests/github-ubuntu-vm.sh
