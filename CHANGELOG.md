@@ -2,6 +2,17 @@
 
 [Turkish](CHANGELOG.tr.md) · **English**
 
+## 1.1.1
+
+- Add optional setup settings, day-to-day management, and native CLI access for WordPress and Joomla.
+- Add a PostgreSQL profile for Joomla and empty sites, a PostgreSQL add-on, and SQL backups.
+- Add web and PHP-FPM validation and reload commands, and optional Composer libraries.
+
+- Add one-command Joomla, server stack, and HTTPS setup with `install.sh DOMAIN --app joomla`.
+- Add Joomla to an existing OZD Server installation with `ozd-server joomla install`.
+- Verify the official Joomla package for the active PHP branch with SHA-256 and use the site's PHP-FPM pool and database.
+- Add Joomla to the Ubuntu VM installation test.
+
 ## 1.1.0
 
 - Prepare the GitHub distribution with Turkish and English installation guides, real test screenshots, and bilingual release notes.

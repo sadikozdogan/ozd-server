@@ -2,6 +2,17 @@
 
 **Türkçe** · [English](CHANGELOG.md)
 
+## 1.1.1
+
+- WordPress ve Joomla için isteğe bağlı kurulum ayarları, günlük yönetim ve yerleşik CLI erişimi eklendi.
+- Joomla ve boş siteler için PostgreSQL profili, mevcut sunucuya PostgreSQL ekleme ve SQL yedekleme desteği eklendi.
+- Web sunucusu ve PHP-FPM doğrulama ve yeniden yükleme komutları ile isteğe bağlı Composer kütüphaneleri eklendi.
+
+- `install.sh ALAN_ADI --app joomla` ile sunucu bileşenlerini, Joomla'yı ve HTTPS'i tek komutla kurma desteği eklendi.
+- Hazır bir OZD Server sunucusuna `ozd-server joomla install` ile Joomla sitesi eklenebilir.
+- PHP sürümüne uygun resmî Joomla paketi SHA-256 ile doğrulanır. Uygulama, siteye ait PHP-FPM havuzu ve veritabanıyla çalışır.
+- Ubuntu VM testine Joomla seçeneği eklendi.
+
 ## 1.1.0
 
 - GitHub dağıtımı için Türkçe ve İngilizce kurulum kılavuzları, gerçek test ekranları ve iki dilli sürüm notları.

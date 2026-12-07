@@ -3,15 +3,20 @@ name: Ubuntu 24.04 kurulumu / Ubuntu 24.04 installation
 on:
   workflow_dispatch:
     inputs:
+      app:
+        description: Kurulacak uygulama / Application to install
+        type: choice
+        options: [wordpress, joomla]
+        default: wordpress
       web:
         description: Web sunucusu profili / Web server profile
         type: choice
         options: [nginx, apache, proxy]
         default: nginx
       db:
-        description: Veritabanı profili / Database profile
+        description: Veritabanı (PostgreSQL için Joomla) / Database (Joomla for PostgreSQL)
         type: choice
-        options: [mysql, mariadb]
+        options: [mysql, mariadb, postgresql]
         default: mysql
       php:
         description: PHP sürümü (8.4/8.5 için Surý) / PHP version (Surý for 8.4/8.5)
@@ -48,6 +53,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
       - name: Temiz Ubuntu VM üzerinde dene / Test in a clean Ubuntu VM
         env:
+          OZD_APP: ${{ inputs.app }}
           OZD_WEB: ${{ inputs.web }}
           OZD_DB: ${{ inputs.db }}
           OZD_PHP: ${{ inputs.php }}

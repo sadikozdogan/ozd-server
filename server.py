@@ -19,13 +19,18 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 P=pathlib.Path
 ROOT=P('/var/lib/ozd-server')
 SITE_ROOT = P('/srv/ozd')
 ACME_ROOT = P('/var/www/ozd-acme')
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 WP_CLI_VERSION = '2.12.0'
 WP_CLI_SHA256 = 'ce34ddd838f7351d6759068d09793f26755463b4a4610a5a5c0a97b68220d85c'
+JOOMLA_RELEASES = {
+    5: ('5.4.11', 'e513205ed33e853673080830ce95b765243061b9b5d4b1c36b25c30a06c752ae'),
+    6: ('6.2.1', '1587c4ec74131ac4cbcf44bce20af22f364486c4169d5c569fb53cf8029c169c'),
+}
 PHP_VERSIONS = ('8.3', '8.4', '8.5')
 UBUNTU_RELEASES = {
     '22.04': ('jammy', '8.1'),
@@ -48,22 +53,24 @@ PHP_EXTENSIONS = {
     'sqlite3': 'SQLite database support',
     'xdebug': 'Development debugger',
 }
+DATABASES = ('mysql', 'mariadb', 'postgresql')
 FPM_DEFAULTS = {'max_children': 5, 'idle_seconds': 10, 'max_requests': 0}
 APT_ENV = dict(os.environ, LC_ALL='C', DEBIAN_FRONTEND='noninteractive')
 
-def run(*args, data=None, user=None, capture=False, env=None, private=False):
+def run(*args, data=None, user=None, capture=False, env=None, private=False, cwd=None):
     cmd=list(map(str,args))
     if user:
         script = 'umask 077; exec "$@"' if private else 'umask 022; exec "$@"'
         cmd = ['runuser', '-u', user, '--', 'sh', '-c', script, 'ozd-server'] + cmd
     stdout = subprocess.DEVNULL if private else subprocess.PIPE if capture else None
     stderr = subprocess.DEVNULL if private else None
-    return subprocess.run(cmd, input=data, text=True, check=True, stdout=stdout, stderr=stderr, env=env).stdout
+    return subprocess.run(cmd, input=data, text=True, check=True, stdout=stdout, stderr=stderr, env=env, cwd=cwd).stdout
 
 
-def run_with_password(*args, data, operation, user=None):
+def run_with_password(*args, data, operation, user=None, cwd=None):
     try:
-        run(*args, data=data, user=user, private=True)
+        options = {'cwd': cwd} if cwd is not None else {}
+        run(*args, data=data, user=user, private=True, **options)
     except subprocess.CalledProcessError as exc:
         raise ValueError(f'{operation} failed (exit {exc.returncode}). Output was hidden to protect credentials.') from None
 
@@ -149,6 +156,8 @@ def save(s):
 
 def services_for(s):
     services = ['named', 'fail2ban', 'certbot.timer', s['db']]
+    if s.get('postgresql') and s['db'] != 'postgresql':
+        services.append('postgresql')
     if s.get('php'):
         services.append(f"php{s['php']}-fpm")
     if s['web'] in ('nginx', 'proxy'):
@@ -169,6 +178,7 @@ def status(_args):
     report = {k: s.get(k) for k in ('web', 'db', 'php', 'ready', 'stage')}
     report.update(sites=sorted(s['sites']),
                   site_stages={name: e.get('stage', 'untracked') for name, e in s['sites'].items()},
+                  site_databases={name: e.get('database', s['db']) for name, e in s['sites'].items()},
                   services=checks, services_healthy=healthy)
     print(json.dumps(report, indent=2))
     return 0 if healthy else 1
@@ -177,8 +187,10 @@ def status(_args):
 def packages_for(web, db, php=None):
     prefix = 'php' + (php or '')
     packages = [f'{prefix}-{component}' for component in PHP_CORE]
+    if db == 'postgresql':
+        packages.append(f'{prefix}-pgsql')
     packages += ['curl', 'ca-certificates', 'bind9', 'bind9-utils', 'certbot',
-                 'ufw', 'fail2ban', 'unzip', db + '-server']
+                 'ufw', 'fail2ban', 'unzip', 'postgresql' if db == 'postgresql' else db + '-server']
     if web in ('apache', 'proxy'):
         packages.append('apache2')
     if web in ('nginx', 'proxy'):
@@ -242,7 +254,7 @@ def install_options(a):
     for key in settings:
         if getattr(a, key) is not None:
             settings[key] = getattr(a, key)
-    if settings['web'] not in ('nginx', 'apache', 'proxy') or settings['db'] not in ('mysql', 'mariadb'):
+    if settings['web'] not in ('nginx', 'apache', 'proxy') or settings['db'] not in DATABASES:
         raise ValueError('Invalid web or database profile')
     if settings['php'] is not None and settings['php'] not in PHP_VERSIONS:
         raise ValueError('PHP version must be 8.3, 8.4 or 8.5')
@@ -268,8 +280,10 @@ def install_plan(a):
             'checks': ['Ubuntu version', 'existing stack', 'web/DNS configuration',
                        'system services'],
             'changes_applied': False, 'preflight_run': False}
+    if getattr(a, 'with_composer', False):
+        plan['packages'].append('composer')
     if a.domain:
-        plan['wordpress'] = {
+        plan[a.app] = {
             'domain': a.domain, 'https': True, 'www': a.www,
             'canonical_host': f'www.{a.domain}' if a.www else a.domain,
             'external_dns_required': True,
@@ -292,7 +306,7 @@ def install_wp_cli(a, version):
         run('curl', '--fail', '--location', '--proto', '=https', '--proto-redir',
             '=https', '-o', candidate,
             f'https://github.com/wp-cli/wp-cli/releases/download/v{WP_CLI_VERSION}/wp-cli-{WP_CLI_VERSION}.phar')
-        if hashlib.sha256(candidate.read_bytes()).hexdigest() != a.wp_cli_sha256.lower():
+        if hashlib.sha256(candidate.read_bytes()).hexdigest() != getattr(a, 'wp_cli_sha256', WP_CLI_SHA256).lower():
             raise ValueError('WP-CLI checksum mismatch')
         candidate.chmod(0o755)
         run(f'/usr/bin/php{version}', candidate, '--info')
@@ -310,7 +324,7 @@ def inspect_host(a):
             raise ValueError('PHP version differs from the existing installation. '
                              'Choose this version on a clean server.')
     else:
-        for p in ['/etc/nginx','/etc/apache2','/var/lib/mysql','/etc/bind']:
+        for p in ['/etc/nginx', '/etc/apache2', '/var/lib/mysql', '/etc/bind', '/etc/postgresql']:
             if P(p).exists(): raise ValueError('Existing stack detected: '+p)
         s={'web':a.web,'db':a.db,'sites':{},'ready':False}
     return s
@@ -326,6 +340,8 @@ def install(a):
     apt_update()
     prepare_php_packages(a, version, suite)
     packages = packages_for(a.web, a.db, version)
+    if getattr(a, 'with_composer', False):
+        packages.append('composer')
     if a.web == 'proxy':
         packages.remove('nginx')  # Configure Apache's alternate port before Nginx starts.
     apt('install', '-y', '--no-remove', *packages)
@@ -345,9 +361,12 @@ def install(a):
     checkpoint(s, 'services')
     run('systemctl', 'enable', '--now', 'named')
     config('/etc/bind/named.conf.options','options { directory "/var/cache/bind"; recursion no; allow-query { any; }; allow-transfer { none; }; listen-on { any; }; listen-on-v6 { any; }; };\n',['named-checkconf'],'named')
-    run('systemctl','enable','--now','named',f'php{v}-fpm','mysql' if a.db=='mysql' else 'mariadb','fail2ban')
-    checkpoint(s, 'wp-cli')
-    install_wp_cli(a, v)
+    run('systemctl','enable','--now','named',f'php{v}-fpm',a.db,'fail2ban')
+    if a.db == 'postgresql':
+        psql('postgres', 'SELECT 1;')
+    if a.db != 'postgresql' and getattr(a, 'app', 'wordpress') == 'wordpress':
+        checkpoint(s, 'wp-cli')
+        install_wp_cli(a, v)
     write('/etc/letsencrypt/renewal-hooks/deploy/ozd-reload', '#!/bin/sh\nset -e\n' + ('systemctl reload apache2\n' if a.web in ('apache','proxy') else '') + ('systemctl reload nginx\n' if a.web in ('nginx','proxy') else ''),0o755)
     run('systemctl','enable','--now','certbot.timer')
     if a.firewall:
@@ -406,7 +425,65 @@ def configure_fpm(a):
     save(settings)
 
 
-def site(a, configure_web=True):
+def postgresql_install(_a):
+    s = state()
+    apt_update()
+    apt('install', '-y', '--no-remove', 'postgresql', f"php{s['php']}-pgsql")
+    run('systemctl', 'enable', '--now', 'postgresql')
+    psql('postgres', 'SELECT 1;')
+    run(f"/usr/sbin/php-fpm{s['php']}", '-t')
+    run('systemctl', 'reload', f"php{s['php']}-fpm")
+    s['postgresql'] = True
+    save(s)
+
+
+def psql(database, sql, private=False):
+    command = ('/usr/bin/psql', '-X', '--set=ON_ERROR_STOP=1', '-At', '--dbname', database)
+    if private:
+        return run_with_password(*command, data=sql, operation='Site PostgreSQL setup',
+                                 user='postgres', cwd='/')
+    return run(*command, data=sql, user='postgres', cwd='/', capture=True)
+
+
+def site_database(s, a, d, application=None):
+    entry = s['sites'].get(d, {})
+    selected = getattr(a, 'database', None)
+    active = entry.get('database', s['db'])
+    if d in s['sites'] and selected and selected != active:
+        raise ValueError('Changing an existing site database requires a separate migration')
+    database = selected or active
+    if database != s['db']:
+        if database != 'postgresql':
+            raise ValueError(f'The server has no {database} profile available')
+        if not s.get('postgresql'):
+            raise ValueError('PostgreSQL is unavailable. Run ozd-server postgresql install first')
+    if application == 'wordpress' and database == 'postgresql':
+        raise ValueError('WordPress requires a MySQL or MariaDB profile')
+    return database
+
+
+def create_site_database(database, key, password):
+    if not re.fullmatch(r'ozd_[a-f0-9]{16}', key) or not re.fullmatch(r'[a-f0-9]{48}', password):
+        raise ValueError('Invalid managed database credentials')
+    if database == 'postgresql':
+        # CREATE DATABASE runs outside a transaction via psql's gexec.
+        sql = rf"""SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', '{key}', '{password}')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{key}') \gexec
+SELECT format('CREATE DATABASE %I OWNER %I', '{key}', '{key}')
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{key}') \gexec
+REVOKE CONNECT, TEMPORARY ON DATABASE "{key}" FROM PUBLIC;
+"""
+        psql('postgres', sql, private=True)
+        return
+
+    sql = (f"CREATE DATABASE IF NOT EXISTS `{key}` CHARACTER SET utf8mb4; "
+           f"CREATE USER IF NOT EXISTS '{key}'@'localhost' IDENTIFIED BY '{password}'; "
+           f"GRANT ALL ON `{key}`.* TO '{key}'@'localhost';\n")
+    run_with_password('mariadb' if database == 'mariadb' else 'mysql',
+                      data=sql, operation='Site database setup')
+
+
+def site(a, configure_web=True, application=None):
     s = state()
     d = domain(a.domain)
     key = 'ozd_' + hashlib.sha256(d.encode()).hexdigest()[:16]
@@ -414,12 +491,19 @@ def site(a, configure_web=True):
     web = home + '/public'
     if d.startswith('www.') and s['sites'].get(d[4:], {}).get('www'):
         raise ValueError(f'{d} is already a www alias of {d[4:]}')
+    database = site_database(s, a, d, application)
     if d not in s['sites']:
         if P(home).exists(): raise ValueError('Existing directory')
         s['sites'][d]={'user':key,'password':secrets.token_hex(24),'ssl':False}
-    s['sites'][d]['stage'] = 'site-setup'
+        if database != s['db']:
+            s['sites'][d]['database'] = database
+    entry = s['sites'][d]
+    if application == 'joomla' and not entry.get('application'):
+        if P(web).is_dir() and any(P(web).iterdir()):
+            raise ValueError(f'{d} already contains site files. Use an empty domain for Joomla.')
+        entry['application'] = application
+    entry['stage'] = 'site-setup'
     save(s)
-    entry=s['sites'][d]
     try: pwd.getpwnam(key)
     except KeyError: run('useradd','--system','--user-group','--home-dir',home,'--shell','/usr/sbin/nologin',key)
     SITE_ROOT.mkdir(mode=0o755, exist_ok=True)
@@ -429,16 +513,12 @@ def site(a, configure_web=True):
     P(home).chmod(0o755)
     P(web).chmod(0o755)
     ACME_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
-    sql = (f"CREATE DATABASE IF NOT EXISTS `{key}` CHARACTER SET utf8mb4; "
-           f"CREATE USER IF NOT EXISTS '{key}'@'localhost' IDENTIFIED BY '{entry['password']}'; "
-           f"GRANT ALL ON `{key}`.* TO '{key}'@'localhost';\n")
-    run_with_password('mariadb' if s['db'] == 'mariadb' else 'mysql',
-                      data=sql, operation='Site database setup')
+    create_site_database(database, key, entry['password'])
     with config_transaction() as stage:
         stage_fpm(s, d, stage)
-        if configure_web:
+        if configure_web or application == 'joomla':
             render_configs(s, d, stage)
-    s['sites'][d]['stage'] = 'site-ready' if configure_web else 'wordpress-install'
+    entry['stage'] = 'site-ready' if configure_web else f'{application or "wordpress"}-install'
     save(s)
 
 def render(s, d, pending_www=False):
@@ -455,6 +535,8 @@ def render_configs(s, d, stage, pending_www=False):
     alias = f'www.{d}' if entry.get('www') else ''
     http_alias = f'www.{d}' if pending_www else alias
     mode = s['web']
+    is_joomla = entry.get('application') == 'joomla'
+    canonical = entry.get('canonical_host', d)
 
     if mode in ('apache', 'proxy'):
         body = f"""DocumentRoot {web}
@@ -475,6 +557,21 @@ Alias /.well-known/acme-challenge/ "{ACME_ROOT}/.well-known/acme-challenge/"
     Options -Indexes
     Require all granted
 </Directory>
+"""
+        if is_joomla:
+            body += f"""<Files "configuration.php">
+Require all denied
+</Files>
+<DirectoryMatch "^{re.escape(str(web))}/(installation|administrator/logs|tmp)(/|$)">
+Require all denied
+</DirectoryMatch>
+"""
+            if entry['ssl'] and mode == 'apache':
+                body += f"""RewriteEngine On
+RewriteCond %{{HTTPS}} !=on [OR]
+RewriteCond %{{HTTP_HOST}} !^{re.escape(canonical)}(?::443)?$ [NC]
+RewriteCond %{{REQUEST_URI}} !^/\\.well-known/acme-challenge/
+RewriteRule ^ https://{canonical}%{{REQUEST_URI}} [R=301,L,NE]
 """
 
         def apache_vhost(port, name_alias, tls_config=''):
@@ -505,8 +602,13 @@ location ~ \\.php$ {{
     fastcgi_pass unix:{sock};
 }}"""
 
-        def nginx_vhost(listen, name_alias):
-            names = f'{d} {name_alias}' if name_alias else d
+        if is_joomla:
+            body = """location = /configuration.php { deny all; }
+    location ~ ^/(?:installation|administrator/logs|tmp)(?:/|$) { deny all; }
+    """ + body
+
+        def nginx_vhost(listen, names, redirect=False):
+            location = f'location / {{ return 301 https://{canonical}$request_uri; }}' if redirect else body
             return f"""server {{
     {listen}
     server_name {names};
@@ -518,16 +620,22 @@ location ~ \\.php$ {{
     }}
     location = /wp-config.php {{ deny all; }}
     location ~ /\\. {{ deny all; }}
-    {body}
+    {location}
 }}
 """
 
-        content = nginx_vhost('listen 80;', http_alias)
+        http_names = f'{d} {http_alias}' if http_alias else d
+        content = nginx_vhost('listen 80;', http_names, redirect=is_joomla and entry['ssl'])
         if entry['ssl']:
             tls = ('listen 443 ssl;\n'
                    f'    ssl_certificate {cert}/fullchain.pem;\n'
                    f'    ssl_certificate_key {cert}/privkey.pem;')
-            content += nginx_vhost(tls, alias)
+            if is_joomla and alias:
+                content += nginx_vhost(tls, canonical)
+                alternate = d if canonical == alias else alias
+                content += nginx_vhost(tls, alternate, redirect=True)
+            else:
+                content += nginx_vhost(tls, f'{d} {alias}' if alias else d)
         stage(f'/etc/nginx/sites-enabled/{d}.conf', content, ['nginx', '-t'], 'nginx')
 
 
@@ -540,17 +648,18 @@ def wp_cli(settings, web):
     return (str(path), f'--path={web}')
 
 
-def prompt_wordpress_identity(a):
+def prompt_application_identity(a, application):
     if not a.unattended and not sys.stdin.isatty():
         raise ValueError('Run setup in a terminal or provide --unattended and --email')
     if a.admin is None:
-        a.admin = 'siteadmin' if a.unattended else input('WordPress username [siteadmin]: ').strip() or 'siteadmin'
+        a.admin = 'siteadmin' if a.unattended else input(f'{application} username [siteadmin]: ').strip() or 'siteadmin'
     if a.email is None:
         if a.unattended:
             raise ValueError('--unattended requires --email')
-        a.email = input('WordPress and SSL email: ').strip()
-    if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,60}', a.admin):
-        raise ValueError('Invalid WordPress username')
+        a.email = input(f'{application} and SSL email: ').strip()
+    pattern = r'[A-Za-z0-9_.@-]{2,60}' if application == 'Joomla' else r'[A-Za-z0-9_.@-]{1,60}'
+    if not re.fullmatch(pattern, a.admin):
+        raise ValueError(f'Invalid {application} username')
     if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', a.email):
         raise ValueError('Enter a valid email address')
 
@@ -558,28 +667,132 @@ def prompt_wordpress_identity(a):
 def install_project(a):
     if not a.domain:
         return install(a)
-    prompt_wordpress_identity(a)
+    is_joomla = getattr(a, 'app', 'wordpress') == 'joomla'
+    cms, admin_path = ('Joomla', 'administrator') if is_joomla else ('WordPress', 'wp-admin')
+    prompt_application_identity(a, cms)
+    prompt_site_settings(a)
+    validate_site_settings(cms.lower(), setting_values(a, ('description', 'timezone')))
     print('OZD Server: point the necessary DNS records at this server before SSL validation.', flush=True)
-    if not inspect_host(a)['ready']:
+    current = inspect_host(a)
+    if not current['ready']:
         install(a)
+    elif getattr(a, 'with_composer', False) and not P('/usr/bin/composer').is_file():
+        install_composer(current['php'])
     a.ssl = True
-    wordpress(a)
+    (joomla if is_joomla else wordpress)(a)
     host = f'www.{a.domain}' if a.www else a.domain
     print(f'OZD Server installation complete: https://{host}/')
-    print(f'WordPress administration: https://{host}/wp-admin/')
+    print(f'{cms} administration: https://{host}/{admin_path}/')
+
+
+def prompt_site_settings(a):
+    if not getattr(a, 'configure', False):
+        return
+    if not sys.stdin.isatty():
+        raise ValueError('--configure requires an interactive terminal')
+    for field, prompt in (
+        ('title', 'Site title'), ('description', 'Site description'),
+        ('timezone', 'Time zone, e.g. Europe/Istanbul'),
+    ):
+        if getattr(a, field) is None:
+            value = input(f'{prompt} [Enter = default]: ').strip()
+            setattr(a, field, value or None)
+
+
+def cms_runtime(s, d, application=None):
+    entry = managed_site(s, d)
+    web = SITE_ROOT / d / 'public'
+    if entry.get('application') == 'joomla' and (web / 'configuration.php').is_file():
+        detected = 'joomla'
+    elif (web / 'wp-config.php').is_file() and (web / 'wp-includes/version.php').is_file():
+        detected = 'wordpress'
+    else:
+        raise ValueError(f'{d} has no managed WordPress or Joomla installation')
+    if application and application != detected:
+        raise ValueError(f'{d} is managed as a {detected} site')
+
+    if detected == 'wordpress':
+        command = wp_cli(s, web)
+    else:
+        command = (f"/usr/bin/php{s['php']}", web / 'cli/joomla.php')
+    return detected, command, web, entry['user']
+
+
+def cms_cli(a):
+    _, command, web, user = cms_runtime(state(), domain(a.domain), a.cmd)
+    if not a.arguments:
+        a.arguments = ['help' if a.cmd == 'wordpress' else 'list']
+    if a.cmd == 'wordpress':
+        reserved = {'--path', '--ssh', '--http', '--exec', '--require', '--allow-root'}
+        if any(arg.split('=', 1)[0] in reserved for arg in a.arguments):
+            raise ValueError('WP-CLI site, transport and bootstrap overrides are unavailable through OZD Server')
+    run(*command, *a.arguments, user=user, cwd=web)
+
+
+def validate_site_settings(application, values):
+    if 'timezone' in values:
+        try:
+            ZoneInfo(values['timezone'])
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError('Use a valid IANA time zone, such as Europe/Istanbul or UTC') from None
+    if application == 'joomla':
+        # The bundled Joomla CLI splits assignments on "=" and coerces literal booleans.
+        if any('=' in value or value in ('true', 'false') for value in values.values()):
+            raise ValueError('Joomla CLI setting values cannot include "=" or be the literal true or false')
+
+
+def general_settings(s, d, values):
+    application, command, web, user = cms_runtime(s, d)
+    fields = {
+        'title': ('blogname', 'sitename'),
+        'description': ('blogdescription', 'MetaDesc'),
+        'timezone': ('timezone_string', 'offset'),
+    }
+    field_index = 1 if application == 'joomla' else 0
+    mapping = {key: names[field_index] for key, names in fields.items()}
+    if not values:
+        for key, native in mapping.items():
+            print(f'{key}:', flush=True)
+            operation = ('option', 'get') if application == 'wordpress' else ('config:get',)
+            run(*command, *operation, native, user=user, cwd=web)
+        return
+    validate_site_settings(application, values)
+    if application == 'joomla':
+        try:
+            run(*command, 'config:set', *(f'{mapping[key]}={value}' for key, value in values.items()),
+                user=user, cwd=web)
+        finally:
+            run('chmod', '0600', web / 'configuration.php', user=user, cwd=web)
+    else:
+        for key, value in values.items():
+            run(*command, 'option', 'update', mapping[key], data=value, user=user, cwd=web)
+
+
+def setting_values(a, fields=('title', 'description', 'timezone')):
+    return {field: getattr(a, field) for field in fields if getattr(a, field, None) is not None}
+
+
+def site_settings(a):
+    general_settings(state(), domain(a.domain), setting_values(a))
 
 
 def wordpress_password(a, password_file):
+    return admin_password(a, password_file, 'WordPress')
+
+
+def admin_password(a, password_file, application):
     if password_file.is_file():
         return password_file.read_text().rstrip('\n')
     if not a.unattended:
         with warnings.catch_warnings():
             warnings.simplefilter('error', getpass.GetPassWarning)
             try:
-                password = getpass.getpass('WordPress admin password (hidden, empty = generated): ')
+                password = getpass.getpass(f'{application} admin password (hidden, empty = generated): ')
             except getpass.GetPassWarning:
                 raise ValueError('A terminal with hidden input or --unattended is required') from None
         if password:
+            if application == 'Joomla' and (len(password) < 12 or password != password.strip()):
+                raise ValueError('The Joomla password needs at least 12 characters and no surrounding whitespace')
             return password
     password = secrets.token_urlsafe(24)
     write(password_file, password + '\n', 0o600)
@@ -588,6 +801,15 @@ def wordpress_password(a, password_file):
 
 def wordpress(a):
     d = domain(a.domain)
+    if getattr(a, 'cmd', None) == 'wordpress':
+        prompt_site_settings(a)
+    validate_site_settings('wordpress', setting_values(a, ('description', 'timezone')))
+    settings = state()
+    if settings['sites'].get(d, {}).get('application') == 'joomla':
+        raise ValueError(f'{d} is already managed as a Joomla site')
+    site_database(settings, a, d, 'wordpress')
+    if not os.access('/usr/local/bin/wp', os.X_OK):
+        install_wp_cli(a, settings['php'])
     site(a, configure_web=False)
     s = state()
     entry = managed_site(s, d)
@@ -616,11 +838,114 @@ def wordpress(a):
         print('WordPress installed successfully.')
         if password_file.is_file():
             print('Generated admin password file:', password_file)
+    values = setting_values(a, ('description', 'timezone'))
+    if values:
+        general_settings(s, d, values)
     render(s, d)
     s['sites'][d]['stage'] = 'wordpress-ready'
     save(s)
     if a.ssl:
         ssl(a)
+
+
+def unpack_joomla(web, key, php):
+    major = 6 if tuple(map(int, php.split('.'))) >= (8, 3) else 5
+    version, checksum = JOOMLA_RELEASES[major]
+    print(f'Downloading Joomla {version}', flush=True)
+    url = (f'https://github.com/joomla/joomla-cms/releases/download/{version}/'
+           f'Joomla_{version}-Stable-Full_Package.zip')
+    with tempfile.TemporaryDirectory(prefix='.joomla-', dir=web.parent) as folder:
+        archive = P(folder) / 'joomla.zip'
+        unpacked = P(folder) / 'public'
+        run('curl', '--fail', '--silent', '--show-error', '--location', '--retry', '2',
+            '--connect-timeout', '15', '--max-time', '180', '--proto', '=https',
+            '--proto-redir', '=https', '--output', archive, url)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != checksum:
+            raise ValueError('Joomla package checksum mismatch')
+        run('unzip', '-q', archive, '-d', unpacked)
+        if not (unpacked / 'installation/joomla.php').is_file():
+            raise ValueError('Joomla CLI installer is missing from the release package')
+        run('chown', '-hR', f'{key}:{key}', unpacked)
+        unpacked.chmod(0o755)
+        unpacked.replace(web)
+
+
+def install_joomla_cms(a, web, entry, php, database='mysql'):
+    key = entry['user']
+    password_file = ROOT / (a.domain + '.admin-password')
+    password = admin_password(a, password_file, 'Joomla')
+    driver, host = ('pgsql', '127.0.0.1') if database == 'postgresql' else ('mysqli', 'localhost')
+    arguments = [
+        str(web / 'installation/joomla.php'), 'install', '--no-interaction',
+        f'--site-name={a.title or a.domain}', f'--admin-user={a.admin}',
+        f'--admin-username={a.admin}', f'--admin-email={a.email}', f'--admin-password={password}',
+        f'--db-type={driver}', f'--db-host={host}', f'--db-name={key}', f'--db-user={key}',
+        f'--db-pass={entry["password"]}', '--db-prefix=ozd_', '--db-encryption=0', '--public-folder=',
+    ]
+    # Populate Joomla's CLI argument array inside PHP so passwords stay out of OS process arguments.
+    launcher = """
+$argv = $_SERVER['argv'] = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
+$argc = $_SERVER['argc'] = count($argv);
+chdir(dirname($argv[0], 2));
+require $argv[0];
+"""
+    run_with_password(f'/usr/bin/php{php}', '-d', 'register_argc_argv=1', '-r', launcher,
+                      data=json.dumps(arguments), user=key, operation='Joomla installation')
+
+
+def joomla(a):
+    d = a.domain = domain(a.domain)
+    if a.cmd == 'joomla':
+        prompt_application_identity(a, 'Joomla')
+        prompt_site_settings(a)
+    validate_site_settings('joomla', setting_values(a, ('description', 'timezone')))
+    site(a, configure_web=False, application='joomla')
+    s = state()
+    entry = managed_site(s, d)
+    database = entry.get('database', s['db'])
+    web = SITE_ROOT / d / 'public'
+    installer = web / 'installation/joomla.php'
+    config_file = web / 'configuration.php'
+    if not entry.get('joomla_installed'):
+        if not any(web.iterdir()):
+            unpack_joomla(web, entry['user'], s['php'])
+        if not config_file.is_file():
+            if not installer.is_file():
+                raise ValueError('Joomla installer is missing and the site is incomplete')
+            install_joomla_cms(a, web, entry, s['php'], database)
+        if not config_file.is_file():
+            raise ValueError('Joomla CLI did not write configuration.php')
+        admin_query = ('SELECT COUNT(*) FROM ozd_users u JOIN ozd_user_usergroup_map m '
+                       'ON m.user_id = u.id WHERE m.group_id = 8 AND u.block = 0;')
+        if database == 'postgresql':
+            admin_count = psql(entry['user'], admin_query).strip()
+        else:
+            client = 'mariadb' if database == 'mariadb' else 'mysql'
+            admin_count = run(client, '--batch', '--skip-column-names', entry['user'],
+                              data=admin_query, capture=True).strip()
+        if not admin_count.isdecimal() or int(admin_count) == 0:
+            raise ValueError('Joomla CLI did not create an active administrator')
+        run('chmod', '0600', config_file, user=entry['user'])
+        if (web / 'installation').exists():
+            run('rm', '-rf', '--', web / 'installation', user=entry['user'])
+        entry['joomla_installed'] = True
+        print('Joomla installed successfully.')
+    if not config_file.is_file():
+        raise ValueError('The managed Joomla configuration is missing')
+    entry['stage'] = 'joomla-ready'
+    save(s)
+    values = setting_values(a, ('description', 'timezone'))
+    if values:
+        general_settings(s, d, values)
+    password_file = ROOT / (d + '.admin-password')
+    if password_file.is_file():
+        print('Generated admin password file:', password_file)
+    if a.ssl:
+        ssl(a)
+    if a.cmd == 'joomla':
+        scheme = 'https' if a.ssl or entry['ssl'] else 'http'
+        host = (f'www.{d}' if a.www else d) if a.www is not None else entry.get('canonical_host', d)
+        print(f'Joomla administration: {scheme}://{host}/administrator/')
 
 
 def ssl(a):
@@ -666,7 +991,7 @@ def ssl(a):
     save(s)
 
     web = SITE_ROOT / d / 'public'
-    if (web / 'wp-config.php').exists():
+    if entry.get('application') != 'joomla' and (web / 'wp-config.php').exists():
         wp = wp_cli(s, web)
         if s['web'] == 'proxy':
             run(*wp, 'config', 'set', 'FORCE_SSL_ADMIN', 'true', '--raw', user=entry['user'])
@@ -730,14 +1055,24 @@ def backup_site(s, d):
     backups.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.backup-', dir=backups) as temp:
         temp = P(temp)
-        database = 'mariadb-dump' if s['db'] == 'mariadb' else 'mysqldump'
+        database = s['sites'][d].get('database', s['db'])
+        if database == 'postgresql':
+            dump = ['runuser', '-u', 'postgres', '--', '/usr/bin/pg_dump', '--format=plain', '--dbname', user]
+        else:
+            client = 'mariadb-dump' if database == 'mariadb' else 'mysqldump'
+            dump = [client, '--single-transaction', '--no-tablespaces', '--', user]
         with (temp / 'database.sql').open('wb') as output:
-            subprocess.run([database, '--single-transaction', '--no-tablespaces',
-                            '--', user], stdout=output, check=True)
+            options = {'cwd': '/'} if database == 'postgresql' else {}
+            subprocess.run(dump, stdout=output, check=True, **options)
+        files = ['public']
+        library_dir = home / 'php-libraries'
+        if library_dir.is_dir() and not library_dir.is_symlink():
+            files.extend(f'php-libraries/{name}' for name in ('composer.json', 'composer.lock')
+                         if (library_dir / name).is_file())
         with (temp / 'site.tar.gz').open('wb') as output:
             subprocess.run(['runuser', '-u', user, '--', 'tar', '-czf', '-',
-                            '-C', str(home), 'public'], stdout=output, check=True)
-        write(temp / 'manifest.json', json.dumps({'domain': d, 'database': user,
+                            '-C', str(home), *files], stdout=output, check=True)
+        write(temp / 'manifest.json', json.dumps({'domain': d, 'database': user, 'database_engine': database,
               'created_at': datetime.now(timezone.utc).isoformat()}, indent=2) + '\n', 0o600)
         final = backups / (d + '-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
                            + '-' + secrets.token_hex(4))
@@ -847,6 +1182,80 @@ def python_install(a):
     print(f'OZD Server Python environment: {venv}')
 
 
+def service_operation(a):
+    s = state()
+    version = s['php']
+    available = {
+        'nginx': ('nginx', ('nginx', '-t')),
+        'apache': ('apache2', ('apache2ctl', 'configtest')),
+        'php': (f'php{version}-fpm', (f'/usr/sbin/php-fpm{version}', '-t')),
+    }
+    web_profiles = {'nginx': ['nginx'], 'apache': ['apache'], 'proxy': ['apache', 'nginx']}
+    enabled = web_profiles[s['web']]
+    targets = enabled if a.component == 'web' else [a.component]
+    if a.component not in ('web', 'php') and a.component not in enabled:
+        raise ValueError(f'{a.component} is not part of the active web profile')
+    if a.action == 'status':
+        run('systemctl', '--no-pager', 'status', *(available[component][0] for component in targets))
+        return
+    for component in targets:
+        run(*available[component][1])
+    if a.action == 'reload':
+        run('systemctl', 'reload', *(available[component][0] for component in targets))
+
+
+def install_composer(version):
+    apt_update()
+    apt('install', '-y', '--no-remove', 'composer')
+    run(f'/usr/bin/php{version}', '/usr/bin/composer', '--version', '--no-plugins', '--no-scripts',
+        user='www-data', cwd='/')
+
+
+def composer_operation(a):
+    s = state()
+    executable = P('/usr/bin/composer')
+    php = f"/usr/bin/php{s['php']}"
+    if a.action == 'install' and not a.domain:
+        return install_composer(s['php'])
+
+    name = domain(a.domain)
+    user = managed_site(s, name)['user']
+    account = pwd.getpwnam(user)
+    home = SITE_ROOT / name
+    if home.is_symlink() or not home.is_dir() or home.stat().st_uid != 0:
+        raise ValueError('Managed site directory is missing or is not root-owned')
+    project = home / 'php-libraries'
+    if a.action == 'install' and not (project / 'composer.json').is_file():
+        raise ValueError('No composer.json in the site library directory; use composer require or supply the manifest')
+    if a.action == 'require' and not all(
+            re.fullmatch(r'[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*(?::[0-9A-Za-z.*^~<>=|!,+-]+)?', item)
+            for item in a.packages):
+        raise ValueError('Use Composer package names such as psr/log or psr/log:^3.0')
+    if project.is_symlink() or (project.exists() and not project.is_dir()):
+        raise ValueError('Invalid site library directory')
+    if not project.exists():
+        project.mkdir(mode=0o700)
+        os.chown(project, account.pw_uid, account.pw_gid)
+    if project.stat().st_uid != account.pw_uid:
+        raise ValueError('Site library directory must belong to the site account')
+    if not executable.is_file():
+        install_composer(s['php'])
+    # Composer may need an install cache, kept outside the web root.
+    run('/usr/bin/env', f'COMPOSER_HOME={project / ".composer"}', 'COMPOSER=composer.json', php, executable,
+        '--no-interaction', '--no-plugins', '--no-scripts', a.action, *getattr(a, 'packages', ()),
+        user=user, cwd=project)
+    print(f'Composer libraries: {project / "vendor"}')
+
+
+def site_options(parser, install=False):
+    parser.add_argument('--title', help='Site title')
+    parser.add_argument('--description', help='Site description')
+    parser.add_argument('--timezone', help='IANA time zone, e.g. Europe/Istanbul')
+    if install:
+        parser.add_argument('--configure', action='store_true',
+                            help='Prompt for optional site settings; Enter keeps defaults')
+
+
 def integer_range(minimum, maximum):
     def parse(value):
         number = int(value)
@@ -862,7 +1271,8 @@ def main():
     p.add_argument('--version', action='version', version=f'OZD Server {VERSION}')
     i = sub.add_parser('install')
     i.add_argument('--web', choices=['nginx', 'apache', 'proxy'])
-    i.add_argument('--db', choices=['mysql', 'mariadb'])
+    i.add_argument('--db', choices=DATABASES)
+    i.add_argument('--with-composer', action='store_true', help='Install Composer from Ubuntu packages')
     i.add_argument('--firewall', action=argparse.BooleanOptionalAction)
     i.add_argument('--ssh-port', type=int)
     i.add_argument('--php', choices=PHP_VERSIONS, help='PHP branch for a new installation')
@@ -874,25 +1284,72 @@ def main():
     preview.add_argument('--check-host', action='store_true', help='Read-only host preflight')
     i.add_argument('--wp-cli-sha256', default=WP_CLI_SHA256,
                    help='Override the bundled SHA-256 for the pinned WP-CLI release')
-    i.add_argument('domain', nargs='?', help='Domain for automatic WordPress and SSL setup')
+    i.add_argument('domain', nargs='?', help='Domain for automatic application and SSL setup')
+    i.add_argument('--app', choices=('wordpress', 'joomla'), default='wordpress',
+                   help='Application to install with the domain (default: wordpress)')
     i.add_argument('--www', action=argparse.BooleanOptionalAction, default=True,
                    help='Use www as the primary address (default); --no-www uses the base domain')
-    i.add_argument('--admin', help='WordPress login; prompt if omitted')
-    i.add_argument('--email', help='WordPress and SSL email; prompt if omitted')
-    i.add_argument('--title', help='WordPress site title')
-    i.add_argument('--locale', default='tr_TR')
+    i.add_argument('--admin', help='Application login; prompt if omitted')
+    i.add_argument('--email', help='Application and SSL email; prompt if omitted')
+    site_options(i, install=True)
+    i.add_argument('--locale', help='WordPress locale (default: tr_TR)')
     i.add_argument('--unattended', action='store_true',
                    help='Generate a password and require --email; intended for automation')
     i.set_defaults(fn=install_project)
-    for name,fn in [('site',site),('wordpress',wordpress),('ssl',ssl),('dns',dns)]:
-        q=sub.add_parser(name); q.add_argument('action',choices=['create' if name in ('site','dns') else 'install']); q.add_argument('domain'); q.set_defaults(fn=fn)
-        if name in ('wordpress', 'ssl'):
+    for name, action, fn in (('site', 'create', site), ('ssl', 'install', ssl), ('dns', 'create', dns)):
+        q = sub.add_parser(name)
+        q.add_argument('action', choices=[action])
+        q.add_argument('domain')
+        q.set_defaults(fn=fn)
+        if name == 'ssl':
             q.add_argument('--email', required=True)
-            q.add_argument('--www', action=argparse.BooleanOptionalAction,
-                           help='Also certify www and use it as the primary site name')
-        if name=='wordpress':
-            q.add_argument('--title'); q.add_argument('--admin',default='siteadmin'); q.add_argument('--locale',default='tr_TR'); q.add_argument('--unattended',action='store_true'); q.add_argument('--ssl',action='store_true')
-        if name=='dns': q.add_argument('--ip',required=True); q.add_argument('--ns',required=True)
+            q.add_argument('--www', action=argparse.BooleanOptionalAction)
+        elif name == 'dns':
+            q.add_argument('--ip', required=True)
+            q.add_argument('--ns', required=True)
+        else:
+            q.add_argument('--database', choices=DATABASES)
+    for name, fn in (('wordpress', wordpress), ('joomla', joomla)):
+        cms = sub.add_parser(name)
+        actions = cms.add_subparsers(dest='action', required=True)
+        q = actions.add_parser('install')
+        q.add_argument('domain')
+        q.add_argument('--email', required=True)
+        q.add_argument('--www', action=argparse.BooleanOptionalAction,
+                       help='Also certify www and use it as the primary site name')
+        q.add_argument('--admin', default='siteadmin' if name == 'wordpress' else None)
+        q.add_argument('--unattended', action='store_true')
+        q.add_argument('--ssl', action='store_true')
+        site_options(q, install=True)
+        if name == 'wordpress':
+            q.add_argument('--locale', default='tr_TR')
+        else:
+            q.add_argument('--database', choices=DATABASES)
+        q.set_defaults(fn=fn)
+        native = actions.add_parser('cli', help='Run the native CMS CLI as the site user')
+        native.add_argument('domain')
+        native.add_argument('arguments', nargs=argparse.REMAINDER)
+        native.set_defaults(fn=cms_cli)
+        settings = actions.add_parser('settings', help='View or set general site settings')
+        settings.add_argument('domain')
+        site_options(settings)
+        settings.set_defaults(fn=site_settings)
+    service = sub.add_parser('service', help='Inspect, check or reload the configured services')
+    service.add_argument('action', choices=('status', 'check', 'reload'))
+    service.add_argument('component', choices=('web', 'nginx', 'apache', 'php'))
+    service.set_defaults(fn=service_operation)
+    pg = sub.add_parser('postgresql', help='Add PostgreSQL to the current server profile')
+    pg.add_argument('action', choices=['install'])
+    pg.set_defaults(fn=postgresql_install)
+    composer = sub.add_parser('composer', help='Install Composer or manage private site libraries')
+    composer_actions = composer.add_subparsers(dest='action', required=True)
+    composer_install = composer_actions.add_parser('install')
+    composer_install.add_argument('domain', nargs='?')
+    composer_install.set_defaults(fn=composer_operation)
+    composer_require = composer_actions.add_parser('require')
+    composer_require.add_argument('domain')
+    composer_require.add_argument('packages', nargs='+')
+    composer_require.set_defaults(fn=composer_operation)
     sub.add_parser('status').set_defaults(fn=status)
     update = sub.add_parser('update', help='Preview or apply Ubuntu package updates')
     update.add_argument('--apply', action='store_true',
@@ -920,10 +1377,20 @@ def main():
     b.add_argument('--all', action='store_true')
     b.set_defaults(fn=backup)
     a = p.parse_args()
-    if a.cmd == 'wordpress' and a.www is not None and not a.ssl:
-        p.error('wordpress install --www requires --ssl')
+    if (a.cmd in ('wordpress', 'joomla') and a.action == 'install'
+            and a.www is not None and not a.ssl):
+        p.error(f'{a.cmd} install --www/--no-www requires --ssl')
+    if getattr(a, 'configure', False) and getattr(a, 'unattended', False):
+        p.error('--configure requires an interactive installation')
     if a.cmd == 'install':
+        if a.app == 'joomla' and not a.domain:
+            p.error('--app joomla requires a domain')
+        if a.app == 'joomla' and a.locale is not None:
+            p.error('--locale is a WordPress option')
+        a.locale = a.locale or 'tr_TR'
         install_options(a)
+        if a.domain and a.app == 'wordpress' and a.db == 'postgresql':
+            p.error('WordPress requires --db mysql or --db mariadb')
         if a.domain:
             a.domain = domain(a.domain)
             if a.www:

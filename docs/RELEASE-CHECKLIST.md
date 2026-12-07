@@ -2,7 +2,7 @@
 
 **Türkçe** · [English](RELEASE-CHECKLIST.en.md) · [OZD Server](../README.md)
 
-Ubuntu 24.04, Nginx, MySQL ve PHP 8.3 ile tek komutlu WordPress ve Let's
+1.1.0 testinde Ubuntu 24.04, Nginx, MySQL ve PHP 8.3 ile tek komutlu WordPress ve Let's
 Encrypt kurulumu gerçek bir test VPS'sinde doğrulandı. Diğer profil
 kombinasyonları, otomatik sertifika yenilemesi ve yedekten geri yükleme
 ayrı doğrulama gerektirir.
@@ -19,20 +19,22 @@ ayrı doğrulama gerektirir.
 3. GitHub Actions'ta **Ubuntu 24.04 kurulumu / Ubuntu 24.04 installation**
    iş akışını elle başlat. Aynı testi ayrılmış bir Ubuntu VM'sinde
    doğrudan da çalıştırabilirsin. Bu test yerel bir sertifikayla web,
-   WordPress, TLS, PHP-FPM, BIND, Python ve yedek çıktısını denetler.
+   seçilen uygulamayı, TLS'yi, PHP-FPM'i, BIND'i, Python'u ve yedek çıktısını denetler.
 
    ```bash
    sudo OZD_DISPOSABLE_VM=yes bash tests/smoke-ubuntu.sh nginx mysql
-   sudo OZD_DISPOSABLE_VM=yes OZD_NO_WWW=true bash tests/smoke-ubuntu.sh nginx mysql
+   sudo OZD_DISPOSABLE_VM=yes OZD_APP=joomla bash tests/smoke-ubuntu.sh nginx mysql
+   sudo OZD_DISPOSABLE_VM=yes OZD_APP=joomla OZD_NO_WWW=true bash tests/smoke-ubuntu.sh apache mariadb
+   sudo OZD_DISPOSABLE_VM=yes OZD_APP=joomla bash tests/smoke-ubuntu.sh nginx postgresql
    ```
 
-   İkinci örnek için ayrı ve temiz bir VM kullan.
+   Her örnek için ayrı ve temiz bir VM kullan.
 4. Paket indirme kesintisinden ve web sunucusunun yapılandırma yükleme
    hatasından sonra aynı komutla devam etmeyi doğrula. Önceden çalışan
    sitenin yapılandırmasını kontrol et.
 5. Denetimindeki bir test alan adıyla canlı HTTPS, `www`, `--no-www` ve
    Certbot deneme yenilemesini doğrula. `AAAA` kaydı yayımlanıyorsa IPv6'dan da test et.
-6. Yedeği ayrı bir VM'de aç, SQL'i içe aktar ve dosya izinlerini, WordPress
+6. Yedeği ayrı bir VM'de aç, SQL'i içe aktar ve dosya izinlerini, uygulamanın
    yönetim panelini, kalıcı bağlantıları ve ana sayfayı doğrula.
 7. UFW seçeneğini konsol erişimi olan bir test VM'sinde dene ve SSH
    bağlantısının açık kaldığını doğrula.
@@ -42,6 +44,6 @@ ayrı doğrulama gerektirir.
    ```bash
    bash scripts/build-release.sh
    cd dist
-   sha256sum -c ozd-server-1.1.0.zip.sha256
-   unzip -t ozd-server-1.1.0.zip
+   sha256sum -c ozd-server-1.1.1.zip.sha256
+   unzip -t ozd-server-1.1.1.zip
    ```

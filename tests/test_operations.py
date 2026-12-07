@@ -16,7 +16,7 @@ import server
 
 
 def site_state(web='nginx', ssl=False):
-    return {'web': web, 'php': '8.4', 'sites': {
+    return {'web': web, 'db': 'mysql', 'php': '8.4', 'sites': {
         'example.test': {'user': 'ozd_test', 'ssl': ssl}
     }}
 
@@ -114,6 +114,30 @@ class CombinedInstallation(unittest.TestCase):
             self.assertTrue(plan['wordpress']['https'])
             self.assertTrue(plan['wordpress']['external_dns_required'])
 
+    def test_joomla_preview_has_its_own_plan(self):
+        installer = Path(server.__file__).with_name('install.sh')
+        result = subprocess.run(['bash', installer, 'example.test', '--app', 'joomla', '--no-www', '--dry-run'],
+                                check=True, capture_output=True, text=True)
+        plan = json.loads(result.stdout)
+        self.assertNotIn('wordpress', plan)
+        self.assertEqual(plan['joomla']['canonical_host'], 'example.test')
+        self.assertTrue(plan['joomla']['https'])
+
+    def test_combined_joomla_setup_selects_only_joomla(self):
+        args = argparse.Namespace(domain='example.test', www=True, app='joomla',
+                                  admin=None, email='admin@example.test', unattended=True)
+        steps = Mock()
+        steps.inspect_host.return_value = {'ready': False}
+        with patch.multiple(server, inspect_host=steps.inspect_host, install=steps.install,
+                            joomla=steps.joomla, wordpress=steps.wordpress):
+            with redirect_stdout(StringIO()) as out:
+                server.install_project(args)
+
+        self.assertEqual(steps.mock_calls, [call.inspect_host(args), call.install(args), call.joomla(args)])
+        self.assertEqual(args.admin, 'siteadmin')
+        self.assertTrue(args.ssl)
+        self.assertIn('https://www.example.test/administrator/', out.getvalue())
+
     def test_interactive_identity_before_install_and_https_afterward(self):
         args = argparse.Namespace(domain='example.test', www=True, admin=None, email=None,
                                   unattended=False)
@@ -175,6 +199,48 @@ except ValueError as error:
                                 check=True, capture_output=True, text=True)
         self.assertNotIn('synthetic-test-password', result.stdout + result.stderr)
         self.assertIn('Test operation failed (exit 9)', result.stdout)
+
+
+class JoomlaInstallation(unittest.TestCase):
+    def test_joomla_cannot_take_over_an_existing_wordpress_site(self):
+        settings = site_state()
+        with tempfile.TemporaryDirectory() as temp:
+            site_root = Path(temp)
+            web = site_root / 'example.test/public'
+            web.mkdir(parents=True)
+            (web / 'wp-config.php').touch()
+            with patch.multiple(server, SITE_ROOT=site_root, state=Mock(return_value=settings), save=Mock()):
+                with self.assertRaisesRegex(ValueError, 'already contains site files'):
+                    server.site(argparse.Namespace(domain='example.test'), application='joomla')
+                server.save.assert_not_called()
+
+    def test_joomla_passwords_are_given_only_on_stdin(self):
+        args = argparse.Namespace(domain='example.test', title='Example Joomla',
+                                  admin='siteadmin', email='admin@example.test', unattended=True)
+        with tempfile.TemporaryDirectory() as temp, patch.multiple(
+                server, ROOT=Path(temp), run_with_password=Mock(),
+                admin_password=Mock(return_value='synthetic-admin-password')):
+            server.install_joomla_cms(args, Path(temp), {'user': 'ozd_test', 'password': 'synthetic-database-password'}, '8.4')
+            process = server.run_with_password.call_args
+        arguments = json.loads(process.kwargs['data'])
+        self.assertIn('--db-pass=synthetic-database-password', arguments)
+        self.assertIn('--admin-password=synthetic-admin-password', arguments)
+        self.assertNotIn('synthetic-', ' '.join(process.args))
+        self.assertEqual(process.kwargs['user'], 'ozd_test')
+
+    def test_joomla_vhosts_use_https_and_keep_the_acme_location(self):
+        for web in ('nginx', 'apache', 'proxy'):
+            with self.subTest(web=web):
+                settings = site_state(ssl=True)
+                settings['web'] = web
+                settings['sites']['example.test'].update(application='joomla', www=True,
+                                                         canonical_host='www.example.test')
+                stage = Mock()
+                server.render_configs(settings, 'example.test', stage)
+                rendered = '\n'.join(item.args[1] for item in stage.call_args_list)
+                self.assertIn('configuration.php', rendered)
+                self.assertIn('/.well-known/acme-challenge/', rendered)
+                self.assertIn('https://www.example.test', rendered)
 
 
 class RuntimeOperations(unittest.TestCase):

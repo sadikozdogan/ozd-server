@@ -7,6 +7,7 @@ set -euo pipefail
   exit 2
 }
 web=${OZD_WEB:-nginx}
+app=${OZD_APP:-wordpress}
 db=${OZD_DB:-mysql}
 php=${OZD_PHP:-}
 php_sury=${OZD_PHP_SURY:-false}
@@ -14,7 +15,9 @@ no_www=${OZD_NO_WWW:-false}
 # Digest listed for the exact PHAR on GitHub's upstream release assets page.
 digest=${OZD_WP_CLI_SHA256:-ce34ddd838f7351d6759068d09793f26755463b4a4610a5a5c0a97b68220d85c}
 case "$web" in nginx|apache|proxy) ;; *) exit 2 ;; esac
-case "$db" in mysql|mariadb) ;; *) exit 2 ;; esac
+case "$app" in wordpress|joomla) ;; *) exit 2 ;; esac
+case "$db" in mysql|mariadb|postgresql) ;; *) exit 2 ;; esac
+[[ $db != postgresql || $app == joomla ]] || { echo "PostgreSQL requires Joomla in this test"; exit 2; }
 case "$php" in ""|8.3|8.4|8.5) ;; *) exit 2 ;; esac
 case "$php_sury" in true|false) ;; *) exit 2 ;; esac
 case "$no_www" in true|false) ;; *) exit 2 ;; esac
@@ -100,4 +103,4 @@ ssh_guest 'timeout 360 cloud-init status --wait'
 ssh_guest 'mkdir -p ~/ozd/tests'
 scp "${opts[@]}" -P 22222 "$root/install.sh" "$root/server.py" ubuntu@127.0.0.1:ozd/
 scp "${opts[@]}" -P 22222 "$root/tests/smoke-ubuntu.sh" ubuntu@127.0.0.1:ozd/tests/
-ssh_guest "cd ~/ozd && sudo OZD_DISPOSABLE_VM=yes OZD_PHP='$php' OZD_PHP_SURY='$php_sury' OZD_NO_WWW='$no_www' bash tests/smoke-ubuntu.sh '$web' '$db' '$digest'"
+ssh_guest "cd ~/ozd && sudo OZD_DISPOSABLE_VM=yes OZD_APP='$app' OZD_PHP='$php' OZD_PHP_SURY='$php_sury' OZD_NO_WWW='$no_www' bash tests/smoke-ubuntu.sh '$web' '$db' '$digest'"
